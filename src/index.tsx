@@ -13,6 +13,7 @@ const DISPLAY_STATUS_PURCHASE = 31;
 const APP_TYPE_SHORTCUT = 1073741824;
 const STORAGE_KEY = "nonsteam_home_fix_state_v1";
 const APP_ROUTE = "/library/app/:appid";
+const OVERVIEW_HOOK_KEY = "__nonsteamHomeFixOverviewHook";
 
 // Auto-link window: the phantom's play time must fall within this long after
 // the shortcut was launched (a launcher hands off to the game).
@@ -336,13 +337,12 @@ function processPhantoms(showToast = false): number {
       }
     }
 
-    // 2. A linked phantom should stay on Home: undo our own hiding. The
-    //    link supersedes its hidden/restored record.
-    const reshow = currentState.hiddenApps.filter((item) =>
-      activeLink(item.appid),
-    );
+    // 2. A linked phantom must stay on Home, whoever hid it. The link
+    //    supersedes its hidden/restored record.
     setHidden(
-      reshow.map((item) => item.appid),
+      phantoms
+        .filter((app) => activeLink(app.appid) && isHidden(app.appid))
+        .map((app) => app.appid),
       false,
     );
     const isLinked = (item: HiddenAppRecord) => Boolean(activeLink(item.appid));
@@ -703,28 +703,37 @@ export default definePlugin(() => {
     // Ignore if SteamClient API is unavailable
   }
 
-  try {
-    const regOverview = win.SteamClient?.Apps?.RegisterForAppOverviewChanges?.(
-      () => {
-        if (!enabled()) return;
-        if (overviewDebounceTimer !== null) {
-          window.clearTimeout(overviewDebounceTimer);
-          timers.delete(overviewDebounceTimer);
-        }
-        overviewDebounceTimer = window.setTimeout(() => {
-          if (overviewDebounceTimer !== null) {
-            timers.delete(overviewDebounceTimer);
-            overviewDebounceTimer = null;
-          }
-          processPhantoms(false);
-        }, 1500);
-        timers.add(overviewDebounceTimer);
-      },
-    );
-    if (regOverview) registrations.push(regOverview);
-  } catch {
-    // Ignore if SteamClient API is unavailable
+  // RegisterForAppOverviewChanges returns nothing to unregister with, so a
+  // listener registered per load would outlive every reload/update. Register
+  // one listener per JS context and point it at the current instance.
+  const onOverviewChange = () => {
+    if (!enabled()) return;
+    if (overviewDebounceTimer !== null) {
+      window.clearTimeout(overviewDebounceTimer);
+      timers.delete(overviewDebounceTimer);
+    }
+    overviewDebounceTimer = window.setTimeout(() => {
+      if (overviewDebounceTimer !== null) {
+        timers.delete(overviewDebounceTimer);
+        overviewDebounceTimer = null;
+      }
+      processPhantoms(false);
+    }, 1500);
+    timers.add(overviewDebounceTimer);
+  };
+  const overviewHook: { handler: (() => void) | null } =
+    win[OVERVIEW_HOOK_KEY] ?? { handler: null };
+  if (!win[OVERVIEW_HOOK_KEY]) {
+    try {
+      win.SteamClient?.Apps?.RegisterForAppOverviewChanges?.(() =>
+        overviewHook.handler?.(),
+      );
+      win[OVERVIEW_HOOK_KEY] = overviewHook;
+    } catch {
+      // Ignore if SteamClient API is unavailable
+    }
   }
+  overviewHook.handler = onOverviewChange;
 
   return {
     name: "NonSteam Home Fix",
@@ -732,6 +741,7 @@ export default definePlugin(() => {
     content: <QuickAccessView />,
     icon: <FaEyeSlash />,
     onDismount() {
+      if (overviewHook.handler === onOverviewChange) overviewHook.handler = null;
       routerHook.removePatch(APP_ROUTE, routePatch);
       timers.forEach((id) => window.clearTimeout(id));
       timers.clear();
