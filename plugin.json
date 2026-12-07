@@ -4,7 +4,12 @@
   "flags": [],
   "api_version": 1,
   "publish": {
-    "tags": ["non-steam", "library", "home", "fix"],
-    "description": "Auto-hide phantom unowned Steam 'Purchase' entries caused by playing Non-Steam games."
+    "tags": [
+      "non-steam",
+      "library",
+      "home",
+      "fix"
+    ],
+    "description": "Turns the phantom 'Purchase' entry Steam puts on Home after you play a non-Steam game into a link to your shortcut's Play page."
   }
 }
