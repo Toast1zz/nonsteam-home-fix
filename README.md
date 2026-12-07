@@ -1,6 +1,6 @@
 # NonSteam Home Fix
 
-A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the Steam Deck. It fixes the "phantom" Steam store entry that takes over your Home screen after you play a non-Steam game: instead of **Purchase**, opening it takes you to your shortcut's **Play** page.
+A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the Steam Deck. It fixes the "phantom" Steam store entry that takes over your Home screen after you play a non-Steam game. Your shortcut takes its place at the front of Home, with **Play** instead of **Purchase**.
 
 ## The problem
 
@@ -11,7 +11,12 @@ Some games launched as non-Steam shortcuts still report a real Steam App ID to t
 
 ## What it does
 
-- **Link to shortcut** (on by default). The plugin finds the shortcut that started each phantom: one launched shortly before the phantom was played, preferring a matching name. The phantom keeps its spot and official artwork on Home, but opening it goes straight to the shortcut's page with **Play**. Back still returns to Home. You can change or remove any link from the panel.
+- **Link to shortcut** (on by default). The plugin finds the shortcut that started each phantom: one launched shortly before the phantom was played, preferring a matching name. Then it:
+  - gives the shortcut the phantom's last play time, so the shortcut sorts to the front of Home like a game you just played. This survives restarts, even when Steam doesn't load the phantom at all;
+  - hides the phantom, so Home doesn't show the same game twice;
+  - redirects any other way into the phantom's page (search, links) to the shortcut's page.
+
+  You can change or remove any link from the panel. Removing a link shows the phantom again.
 - **Hide unlinked phantoms** (on by default). Any phantom with no shortcut to link to is added to Steam's built-in **Hidden** collection.
 - **Restore and stay restored.** Each hidden entry has a restore button. Once you restore an entry, auto-hide leaves it alone. Entries you unhide directly in Steam are treated the same way.
 - **Re-hide** a restored entry, **Restore all** (use it before uninstalling, because Steam's Hidden collection outlives the plugin), and **Scan now**.

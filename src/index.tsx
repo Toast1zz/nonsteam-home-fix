@@ -36,6 +36,9 @@ interface LinkRecord {
   shortcut: number;
   shortcutName: string;
   manual: boolean;
+  // Latest time the phantom was seen played (unix seconds). Kept because
+  // Steam may not load the unowned phantom's data after a restart.
+  lastPlayed?: number;
 }
 
 interface PluginState {
@@ -49,6 +52,9 @@ interface PluginState {
   hiddenApps: HiddenAppRecord[];
   // Apps the user restored by hand: auto-hide must leave these alone.
   keptApps: HiddenAppRecord[];
+  // Phantoms hidden because they are linked (their shortcut takes their
+  // place on Home). Unhidden again if the link goes away.
+  linkHidden: number[];
 }
 
 interface SteamAppOverview {
@@ -92,6 +98,7 @@ function loadState(): PluginState {
     declined: [],
     hiddenApps: [],
     keptApps: [],
+    linkHidden: [],
   };
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -107,6 +114,9 @@ function loadState(): PluginState {
       ),
       hiddenApps: list(parsed?.hiddenApps).filter(isRecord),
       keptApps: list(parsed?.keptApps).filter(isRecord),
+      linkHidden: list(parsed?.linkHidden).filter(
+        (id: any) => typeof id === "number",
+      ),
     };
   } catch {
     return fallback;
@@ -131,6 +141,7 @@ function snapshotState(): PluginState {
     declined: [...currentState.declined],
     hiddenApps: [...currentState.hiddenApps],
     keptApps: [...currentState.keptApps],
+    linkHidden: [...currentState.linkHidden],
   };
 }
 
@@ -219,19 +230,30 @@ function listShortcuts(): SteamAppOverview[] {
     .sort((a, b) => lastPlayed(b) - lastPlayed(a));
 }
 
+const CJK_CHAR_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
 function normalizeName(name: string | undefined): string {
   return (name ?? "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function hasEnoughNameLength(normalized: string): boolean {
+  if (normalized.length >= 4) return true;
+  const cjkCount = normalized.match(CJK_CHAR_RE)?.length ?? 0;
+  return cjkCount >= 2;
 }
 
 function namesMatch(a: string | undefined, b: string | undefined): boolean {
   const x = normalizeName(a);
   const y = normalizeName(b);
-  if (x.length < 4 || y.length < 4) return false;
+  if (!hasEnoughNameLength(x) || !hasEnoughNameLength(y)) return false;
   return x.includes(y) || y.includes(x);
 }
 
 // The shortcut most likely to have started this phantom: launched shortly
 // before the phantom was played, preferring one with a matching name.
+let recentLaunchedShortcut: { appid: number; time: number } | null = null;
+
 function guessShortcut(
   phantom: SteamAppOverview,
   shortcuts: SteamAppOverview[],
@@ -239,7 +261,7 @@ function guessShortcut(
   const played = lastPlayed(phantom);
   if (played <= 0) return undefined;
   const candidates = shortcuts.filter((sc) => {
-    const launched = sc.rt_last_time_played ?? 0;
+    const launched = lastPlayed(sc);
     return (
       launched > 0 &&
       launched <= played + CLOCK_SLOP_SEC &&
@@ -250,11 +272,20 @@ function guessShortcut(
     namesMatch(sc.display_name, phantom.display_name),
   );
   if (byName) return byName;
-  const latest = candidates[0];
+
   if (
-    latest &&
-    played - (latest.rt_last_time_played ?? 0) <= LINK_WINDOW_NO_NAME_SEC
+    recentLaunchedShortcut &&
+    recentLaunchedShortcut.time <= played + CLOCK_SLOP_SEC &&
+    played - recentLaunchedShortcut.time <= LINK_WINDOW_NO_NAME_SEC
   ) {
+    const tracked = candidates.find(
+      (sc) => sc.appid === recentLaunchedShortcut?.appid,
+    );
+    if (tracked) return tracked;
+  }
+
+  const latest = candidates[0];
+  if (latest && played - lastPlayed(latest) <= LINK_WINDOW_NO_NAME_SEC) {
     return latest;
   }
   return undefined;
@@ -277,10 +308,15 @@ function syncWithSteam(): void {
   if (currentState.hiddenApps.length === 0) return;
   const collectionStore = getSteamWindow().collectionStore;
   if (!collectionStore?.BIsHidden) return;
-  // Before Steam has loaded the hidden collection every BIsHidden is false;
-  // an empty collection is ambiguous, so do nothing rather than guess.
-  const hiddenCount = collectionStore.GetCollection?.("hidden")?.allApps?.length;
-  if (!hiddenCount) return;
+  // Before Steam has finished loading collections every BIsHidden is false;
+  // check collectionStore readiness rather than hidden list length so unhiding
+  // the very last hidden app in Steam still syncs into keptApps.
+  const allLoaded = (collectionStore.allAppsCollection?.allApps?.length ?? 0) > 0;
+  const storageLoaded =
+    collectionStore.m_cloudStorageMap instanceof Map
+      ? collectionStore.m_cloudStorageMap.size > 0
+      : Boolean(collectionStore.GetCollection?.("hidden"));
+  if (!allLoaded || !storageLoaded) return;
 
   const stale = currentState.hiddenApps.filter((item) => !isHidden(item.appid));
   if (stale.length === 0) return;
@@ -298,13 +334,88 @@ function syncWithSteam(): void {
   });
 }
 
-// Create missing links, show linked phantoms again, hide the rest.
+// Home puts the game with the newest rt_last_time_locally_played first. Steam
+// credits launcher-started sessions to the phantom, so a linked shortcut never
+// gets that field and sinks down the row. Give it the newer of the phantom's
+// last play and its own last launch. Steam resets the field whenever it
+// refreshes the shortcut's data, so this runs again on every app change.
+function boostLinkedShortcuts(): void {
+  if (!currentState.autoLink || currentState.links.length === 0) return;
+  let changed = false;
+  const links = currentState.links.map((link) => {
+    const phantom = getOverview(link.phantom);
+    const played = phantom ? lastPlayed(phantom) : 0;
+    if (played > (link.lastPlayed ?? 0)) {
+      changed = true;
+      return { ...link, lastPlayed: played };
+    }
+    return link;
+  });
+  if (changed) commitState({ ...currentState, links });
+
+  for (const link of currentState.links) {
+    const shortcut = getOverview(link.shortcut);
+    if (!shortcut) continue;
+    const target = Math.max(
+      link.lastPlayed ?? 0,
+      shortcut.rt_last_time_played ?? 0,
+    );
+    if (target > (shortcut.rt_last_time_locally_played ?? 0)) {
+      try {
+        shortcut.rt_last_time_locally_played = target;
+      } catch {
+        // Read-only in this Steam build; Home order stays Steam's own
+      }
+    }
+  }
+}
+
+// A linked phantom is hidden so its shortcut is the one game tile on Home.
+// Phantoms hidden for a link that no longer exists are shown again.
+function applyLinkVisibility(): void {
+  const linkedIds = currentState.links
+    .filter((link) => activeLink(link.phantom))
+    .map((link) => link.phantom);
+  const linked = new Set(linkedIds);
+
+  const toHide = linkedIds.filter((id) => !isHidden(id));
+  setHidden(toHide, true);
+  const toShow = currentState.linkHidden.filter((id) => !linked.has(id));
+  setHidden(toShow, false);
+
+  const linkHidden = linkedIds.filter((id) => isHidden(id));
+  const sameHidden =
+    linkHidden.length === currentState.linkHidden.length &&
+    linkHidden.every((id) => currentState.linkHidden.includes(id));
+  const isLinked = (item: HiddenAppRecord) => linked.has(item.appid);
+  if (
+    !sameHidden ||
+    currentState.hiddenApps.some(isLinked) ||
+    currentState.keptApps.some(isLinked)
+  ) {
+    commitState({
+      ...currentState,
+      linkHidden,
+      // The link supersedes the phantom's hidden/restored record.
+      hiddenApps: currentState.hiddenApps.filter((item) => !isLinked(item)),
+      keptApps: currentState.keptApps.filter((item) => !isLinked(item)),
+    });
+  }
+}
+
+// Create missing links, swap linked phantoms for their shortcut, hide the rest.
 // Returns how many entries were linked or hidden.
 function processPhantoms(showToast = false): number {
   try {
     syncWithSteam();
     const phantoms = findPhantoms();
-    if (phantoms.length === 0) return 0;
+    if (phantoms.length === 0) {
+      // After a restart Steam may not load the phantom at all; the shortcut
+      // still needs its boost and stale link-hides still need undoing.
+      applyLinkVisibility();
+      boostLinkedShortcuts();
+      return 0;
+    }
 
     // 1. Auto-link
     const newLinks: LinkRecord[] = [];
@@ -337,25 +448,9 @@ function processPhantoms(showToast = false): number {
       }
     }
 
-    // 2. A linked phantom must stay on Home, whoever hid it. The link
-    //    supersedes its hidden/restored record.
-    setHidden(
-      phantoms
-        .filter((app) => activeLink(app.appid) && isHidden(app.appid))
-        .map((app) => app.appid),
-      false,
-    );
-    const isLinked = (item: HiddenAppRecord) => Boolean(activeLink(item.appid));
-    if (
-      currentState.hiddenApps.some(isLinked) ||
-      currentState.keptApps.some(isLinked)
-    ) {
-      commitState({
-        ...currentState,
-        hiddenApps: currentState.hiddenApps.filter((item) => !isLinked(item)),
-        keptApps: currentState.keptApps.filter((item) => !isLinked(item)),
-      });
-    }
+    // 2. Linked phantoms make way for their shortcut on Home.
+    applyLinkVisibility();
+    boostLinkedShortcuts();
 
     // 3. Hide phantoms that have no link.
     let hiddenCount = 0;
@@ -404,7 +499,7 @@ function processPhantoms(showToast = false): number {
 
 function setAutoLink(enabled: boolean): void {
   commitState({ ...currentState, autoLink: enabled });
-  if (enabled) processPhantoms(true);
+  processPhantoms(enabled);
 }
 
 function setAutoHide(enabled: boolean): void {
@@ -490,35 +585,85 @@ function forgetKeptApp(appid: number): void {
 // ---------------------------------------------------------------------------
 // Redirect: opening a linked phantom's page opens its shortcut's page instead.
 
+const APP_PATH_RE = /^\/library\/app\/(\d+)$/;
+
+let pluginMounted = false;
+let redirectTimer: number | null = null;
+let listenedHistory: any = null;
+let unlistenHistory: (() => void) | null = null;
+
+function getGamepadHistory(): any {
+  return getSteamWindow().SteamUIStore?.WindowStore
+    ?.GamepadUIMainWindowInstance?.m_history;
+}
+
+function parseAppIdFromPath(pathname: unknown): number | undefined {
+  if (typeof pathname !== "string") return undefined;
+  const match = APP_PATH_RE.exec(pathname);
+  if (!match) return undefined;
+  const id = Number(match[1]);
+  return Number.isFinite(id) ? id : undefined;
+}
+
 function redirectIfLinked(appid: unknown): void {
-  if (typeof appid !== "number") return;
+  if (!pluginMounted || typeof appid !== "number") return;
   const link = activeLink(appid);
-  if (!link) return;
-  window.setTimeout(() => {
-    const history =
-      getSteamWindow().SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance
-        ?.m_history;
+  if (!link || link.shortcut === appid) return;
+  if (redirectTimer !== null) {
+    window.clearTimeout(redirectTimer);
+    redirectTimer = null;
+  }
+  redirectTimer = window.setTimeout(() => {
+    redirectTimer = null;
+    if (!pluginMounted) return;
+    const active = activeLink(appid);
+    if (!active || active.shortcut === appid) return;
+    const history = getGamepadHistory();
     // replace (not push) so Back returns to where the user came from.
-    if (history?.location?.pathname === `/library/app/${appid}`) {
-      history.replace(`/library/app/${link.shortcut}`);
+    if (parseAppIdFromPath(history?.location?.pathname) === appid) {
+      history.replace(`/library/app/${active.shortcut}`);
     }
   }, 0);
 }
 
-function patchAppRoute(props: any): any {
-  const child = props?.children?.props;
-  const render = child?.renderFunc;
-  if (typeof render !== "function" || render.__nonsteamHomeFix) return props;
-  const wrapped = function (this: any, overview: any, ...rest: any[]) {
+function ensureHistoryListener(): void {
+  if (!pluginMounted) return;
+  const history = getGamepadHistory();
+  if (!history || typeof history.listen !== "function") return;
+  if (history === listenedHistory && unlistenHistory) return;
+
+  if (unlistenHistory) {
     try {
-      redirectIfLinked(overview?.appid);
+      unlistenHistory();
     } catch {
-      // Never break the app page
+      // Ignore cleanup errors from stale history instance
     }
-    return render.call(this, overview, ...rest);
-  };
-  (wrapped as any).__nonsteamHomeFix = true;
-  child.renderFunc = wrapped;
+    unlistenHistory = null;
+  }
+
+  listenedHistory = history;
+  unlistenHistory = history.listen((arg: any) => {
+    const pathname =
+      typeof arg?.pathname === "string"
+        ? arg.pathname
+        : arg?.location?.pathname ?? getGamepadHistory()?.location?.pathname;
+    const appid = parseAppIdFromPath(pathname);
+    if (appid !== undefined) {
+      redirectIfLinked(appid);
+    }
+  });
+}
+
+function observeAppRoute(props: any): any {
+  try {
+    ensureHistoryListener();
+    const appid = parseAppIdFromPath(getGamepadHistory()?.location?.pathname);
+    if (appid !== undefined) {
+      redirectIfLinked(appid);
+    }
+  } catch {
+    // Never break the app page
+  }
   return props;
 }
 
@@ -546,16 +691,28 @@ const QuickAccessView: FC = () => {
   }, []);
 
   const handleManualScan = () => {
-    const changed = processPhantoms(false);
+    const changed = processPhantoms(true);
     setPhantoms(findPhantoms());
     if (changed === 0) toast("没有需要处理的购买幽灵条目");
   };
 
+  const topShortcuts = listShortcuts().slice(0, 50);
+  const topIds = new Set(topShortcuts.map((sc) => sc.appid));
+  const extraLinkedShortcuts: SteamAppOverview[] = [];
+  for (const link of state.links) {
+    if (topIds.has(link.shortcut)) continue;
+    const ov = getOverview(link.shortcut);
+    if (ov) {
+      topIds.add(ov.appid);
+      extraLinkedShortcuts.push(ov);
+    }
+  }
   const shortcutOptions = [
     { data: NO_LINK, label: "不关联" },
-    ...listShortcuts()
-      .slice(0, 50)
-      .map((sc) => ({ data: sc.appid, label: nameOf(sc, sc.appid) })),
+    ...[...topShortcuts, ...extraLinkedShortcuts].map((sc) => ({
+      data: sc.appid,
+      label: nameOf(sc, sc.appid),
+    })),
   ];
 
   // Phantoms Steam reports now, plus linked ones it no longer lists.
@@ -604,7 +761,13 @@ const QuickAccessView: FC = () => {
               <PanelSectionRow key={row.appid}>
                 <DropdownItem
                   label={row.name}
-                  description={selected === NO_LINK ? "未关联" : "主页点开即「开始游戏」"}
+                  description={
+                    selected === NO_LINK
+                      ? "未关联"
+                      : state.autoLink
+                        ? "主页点开即「开始游戏」"
+                        : "已关联（自动跳转已关闭）"
+                  }
                   menuLabel={row.name}
                   rgOptions={shortcutOptions}
                   selectedOption={selected}
@@ -665,6 +828,8 @@ const QuickAccessView: FC = () => {
 };
 
 export default definePlugin(() => {
+  pluginMounted = true;
+  ensureHistoryListener();
   const timers = new Set<number>();
   const registrations: Unregisterable[] = [];
   let overviewDebounceTimer: number | null = null;
@@ -679,9 +844,10 @@ export default definePlugin(() => {
 
   const enabled = () => currentState.autoLink || currentState.autoHide;
 
-  const routePatch = routerHook.addPatch(APP_ROUTE, patchAppRoute);
+  const routePatch = routerHook.addPatch(APP_ROUTE, observeAppRoute);
 
   if (enabled()) {
+    boostLinkedShortcuts();
     scheduleTimer(() => processPhantoms(false), 1500);
   }
 
@@ -690,7 +856,16 @@ export default definePlugin(() => {
   try {
     const regLifetime =
       win.SteamClient?.GameSessions?.RegisterForAppLifetimeNotifications?.(
-        (data: { bRunning?: boolean } | undefined) => {
+        (data: { unAppID?: number; bRunning?: boolean } | undefined) => {
+          if (typeof data?.unAppID === "number") {
+            const ov = getOverview(data.unAppID);
+            if (ov && isShortcut(ov)) {
+              recentLaunchedShortcut = {
+                appid: ov.appid,
+                time: Math.floor(Date.now() / 1000),
+              };
+            }
+          }
           if (!enabled()) return;
           if (data && data.bRunning === false) {
             scheduleTimer(() => processPhantoms(true), 800);
@@ -708,6 +883,9 @@ export default definePlugin(() => {
   // one listener per JS context and point it at the current instance.
   const onOverviewChange = () => {
     if (!enabled()) return;
+    // Steam may have just reset a boosted shortcut; restore it right after
+    // Steam's own handlers run instead of waiting for the debounced scan.
+    scheduleTimer(() => boostLinkedShortcuts(), 0);
     if (overviewDebounceTimer !== null) {
       window.clearTimeout(overviewDebounceTimer);
       timers.delete(overviewDebounceTimer);
@@ -741,6 +919,20 @@ export default definePlugin(() => {
     content: <QuickAccessView />,
     icon: <FaEyeSlash />,
     onDismount() {
+      pluginMounted = false;
+      if (redirectTimer !== null) {
+        window.clearTimeout(redirectTimer);
+        redirectTimer = null;
+      }
+      if (unlistenHistory) {
+        try {
+          unlistenHistory();
+        } catch {
+          // Ignore unlisten errors
+        }
+        unlistenHistory = null;
+      }
+      listenedHistory = null;
       if (overviewHook.handler === onOverviewChange) overviewHook.handler = null;
       routerHook.removePatch(APP_ROUTE, routePatch);
       timers.forEach((id) => window.clearTimeout(id));
