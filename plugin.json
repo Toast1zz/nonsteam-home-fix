@@ -1,0 +1,10 @@
+{
+  "name": "NonSteam Home Fix",
+  "author": "Toast1zz",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["non-steam", "library", "home", "fix"],
+    "description": "Auto-hide phantom unowned Steam 'Purchase' entries caused by playing Non-Steam games."
+  }
+}
