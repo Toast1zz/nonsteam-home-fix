@@ -1,6 +1,6 @@
 {
   "name": "nonsteam-home-fix",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Auto-hide phantom unowned Steam 'Purchase' entries caused by playing Non-Steam games.",
   "type": "module",
   "scripts": {

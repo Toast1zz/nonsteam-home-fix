@@ -1,32 +1,28 @@
 # NonSteam Home Fix
 
-A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the Steam Deck. It hides the "phantom" Steam store entries that show up on your Home screen after you play a non-Steam game.
+A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the Steam Deck. It fixes the "phantom" Steam store entry that takes over your Home screen after you play a non-Steam game: instead of **Purchase**, opening it takes you to your shortcut's **Play** page.
 
 ## The problem
 
-Some games launched as non-Steam shortcuts still report a real Steam App ID to the client. Common cases are games started through an outside launcher, such as the Rockstar Games Launcher. Steam then records play activity for a game you don't own, and that game appears among your recent games with a **Purchase** button.
+Some games launched as non-Steam shortcuts still report a real Steam App ID to the client. Common cases are games started through an outside launcher, such as the Rockstar Games Launcher. Steam then credits the play session to the store app instead of your shortcut:
+
+- The store app, which you don't own, becomes the first tile on Home, and its page only offers **Purchase**.
+- Your shortcut gets no local play time, so it drops to the end of the recent row.
 
 ## What it does
 
-- **Auto-hide.** When a game exits, when app data changes and when the plugin loads, it looks for Steam apps that:
-  - are not non-Steam shortcuts,
-  - are in the *Purchase* state (not owned),
-  - have play history, and
-  - are not already hidden.
-
-  It adds each match to Steam's built-in **Hidden** collection and shows a toast.
+- **Link to shortcut** (on by default). The plugin finds the shortcut that started each phantom: one launched shortly before the phantom was played, preferring a matching name. The phantom keeps its spot and official artwork on Home, but opening it goes straight to the shortcut's page with **Play**. Back still returns to Home. You can change or remove any link from the panel.
+- **Hide unlinked phantoms** (on by default). Any phantom with no shortcut to link to is added to Steam's built-in **Hidden** collection.
 - **Restore and stay restored.** Each hidden entry has a restore button. Once you restore an entry, auto-hide leaves it alone. Entries you unhide directly in Steam are treated the same way.
-- **Re-hide.** A restored entry can be handed back to auto-hide with one click.
-- **Restore all.** Unhides everything the plugin hid. Use this before uninstalling, because Steam's Hidden collection outlives the plugin.
-- **Manual scan.** Runs the same check on demand.
+- **Re-hide** a restored entry, **Restore all** (use it before uninstalling, because Steam's Hidden collection outlives the plugin), and **Scan now**.
 
-The plugin calls Steam's own client APIs only (`collectionStore`, `appStore`). It has no backend logic and makes no network requests.
+The plugin checks for phantoms when a game exits, when app data changes and when it loads. It uses Steam's own client APIs and a Decky route patch only. It has no backend logic and makes no network requests.
 
 > The in-app UI is currently in Simplified Chinese.
 
 ## Caveats
 
-- Steam has no way to tell a phantom entry apart from another unowned game you once played. Refunded games, ended free weekends and revoked family-shared games all look the same, so they are hidden too. Restore any of them once and the plugin won't hide it again.
+- Steam has no way to tell a phantom entry apart from another unowned game you once played. Refunded games, ended free weekends and revoked family-shared games all look the same, so they may be linked or hidden too. Set the link to "不关联" (no link), or restore the entry, and the plugin leaves it alone.
 - The plugin's lists are stored in the Steam client's local storage. The hidden state itself lives in Steam's (cloud-synced) Hidden collection.
 
 ## Install
